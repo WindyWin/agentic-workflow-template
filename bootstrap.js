@@ -1,6 +1,5 @@
 #!/usr/bin/env node
 
-// Handle upgrade mode
 if (process.argv.includes('--upgrade')) {
   require('./upgrade');
   return;
@@ -11,7 +10,6 @@ const fs = require('fs');
 const path = require('path');
 const { execSync } = require('child_process');
 
-// ANSI color codes
 const colors = {
   reset: '\x1b[0m',
   bright: '\x1b[1m',
@@ -19,6 +17,7 @@ const colors = {
   yellow: '\x1b[33m',
   blue: '\x1b[34m',
   cyan: '\x1b[36m',
+  magenta: '\x1b[35m',
 };
 
 function log(message, color = 'reset') {
@@ -31,7 +30,6 @@ function header(message) {
   log('='.repeat(60), 'cyan');
 }
 
-// Readline interface
 const rl = readline.createInterface({
   input: process.stdin,
   output: process.stdout
@@ -45,7 +43,7 @@ function ask(question) {
 
 async function gatherInputs() {
   header('AGENTIC WORKFLOW BOOTSTRAP');
-  log('Setting up an orchestrated subagent workflow for Claude Code\n', 'cyan');
+  log('Setting up an orchestrated subagent workflow for AI coding agents\n', 'cyan');
 
   const answers = {};
 
@@ -60,27 +58,48 @@ async function gatherInputs() {
   answers.brandColors = await ask('9. Brand colors (comma-separated hex codes, or "skip" to fill later):');
   answers.fonts = await ask('10. Font families (comma-separated: "headings: X, body: Y", or "skip"):');
 
+  header('SELECT AGENT STACKS');
+  log('Which AI coding agents do you want to set up?', 'cyan');
+  log('  [c] Claude Code (.claude/)', 'blue');
+  log('  [a] Cursor Agent CLI (.agent/)', 'blue');
+  log('  [g] Gemini CLI (.gemini/)', 'blue');
+  log('  (e.g., "c ag" for Claude + Cursor, "all" for all three)', 'reset');
+
+  let stackInput = await ask('Select stacks (c/a/g, comma-separated, or "all"):');
+  stackInput = stackInput.toLowerCase().trim();
+
+  if (stackInput === 'all') {
+    answers.stacks = ['claude', 'cursor', 'gemini'];
+  } else {
+    const tokens = stackInput.split(/[,\s]+/).filter(Boolean);
+    const stackMap = { c: 'claude', a: 'cursor', g: 'gemini' };
+    answers.stacks = tokens
+      .map(t => stackMap[t])
+      .filter(Boolean);
+  }
+
+  if (answers.stacks.length === 0) {
+    answers.stacks = ['claude'];
+    log('No valid stacks selected — defaulting to Claude Code', 'yellow');
+  }
+
   return answers;
 }
 
 function deriveValues(answers) {
   const derived = {};
 
-  // CMS_NAME: empty if "none", otherwise the CMS name (used for security keyword enrichment)
   const cmsName = answers.cms.toLowerCase() === 'none' ? '' : answers.cms;
 
-  // SECURITY_KEYWORDS: base list + CMS name if applicable
   const baseKeywords = 'API, form, fetch, POST, env, .env, token, auth, secret, cookie, session, input, validation, CSRF, XSS, redirect, sanitize';
   derived.SECURITY_KEYWORDS = cmsName ? `${baseKeywords}, ${cmsName}` : baseKeywords;
 
-  // BRAND_COLORS: use "TBD" message if skipped
   derived.BRAND_COLORS = answers.brandColors.toLowerCase() === 'skip'
-    ? 'TBD — fill in .claude/context/design-system.md'
+    ? 'TBD — fill in context/design-system.md'
     : answers.brandColors;
 
-  // FONTS: use "TBD" message if skipped
   derived.FONTS = answers.fonts.toLowerCase() === 'skip'
-    ? 'TBD — fill in .claude/context/design-system.md'
+    ? 'TBD — fill in context/design-system.md'
     : answers.fonts;
 
   return derived;
@@ -111,7 +130,6 @@ function replaceTokens(content, replacements) {
 }
 
 function processDirectory(sourceDir, targetDir, replacements, filesCreated = []) {
-  // Ensure target directory exists
   if (!fs.existsSync(targetDir)) {
     fs.mkdirSync(targetDir, { recursive: true });
   }
@@ -126,7 +144,6 @@ function processDirectory(sourceDir, targetDir, replacements, filesCreated = [])
     if (stat.isDirectory()) {
       processDirectory(sourcePath, targetPath, replacements, filesCreated);
     } else {
-      // Read file, replace tokens, write to target
       const content = fs.readFileSync(sourcePath, 'utf8');
       const processed = replaceTokens(content, replacements);
       fs.writeFileSync(targetPath, processed, 'utf8');
@@ -137,39 +154,90 @@ function processDirectory(sourceDir, targetDir, replacements, filesCreated = [])
   return filesCreated;
 }
 
+const STACK_CONFIG = {
+  claude: {
+    dirs: ['agents', 'context'],
+    mainFile: 'CLAUDE.md',
+    orchestrationFile: 'ORCHESTRATION.md',
+    handoffDir: '.claude/handoffs',
+  },
+  cursor: {
+    dirs: ['agents', 'context'],
+    mainFile: 'AGENT.md',
+    orchestrationFile: 'ORCHESTRATION.md',
+    handoffDir: '.agent/handoffs',
+  },
+  gemini: {
+    dirs: ['agents', 'context'],
+    mainFile: 'GEMINI.md',
+    orchestrationFile: 'ORCHESTRATION.md',
+    handoffDir: '.gemini/handoffs',
+  },
+};
+
 async function main() {
   try {
-    // Gather inputs
     const answers = await gatherInputs();
     rl.close();
 
-    // Derive computed values
     const derived = deriveValues(answers);
-
-    // Build replacement map
     const replacements = buildReplacements(answers, derived);
 
-    header('PROCESSING TEMPLATES');
-
-    // Locate templates directory (relative to this script)
     const scriptDir = __dirname;
     const templatesDir = path.join(scriptDir, 'templates');
     const targetDir = process.cwd();
+    const sharedDir = path.join(templatesDir, '.shared');
 
-    if (!fs.existsSync(templatesDir)) {
-      log('ERROR: templates/ directory not found!', 'yellow');
-      log(`Expected at: ${templatesDir}`, 'yellow');
-      process.exit(1);
+    header('PROCESSING TEMPLATES');
+
+    const allFilesCreated = [];
+
+    for (const stack of answers.stacks) {
+      const config = STACK_CONFIG[stack];
+      log(`\n${colors.magenta}[${stack.toUpperCase()}]${colors.reset}`, 'bright');
+      log(`  Stack dir: .${config.handoffDir.split('/')[0]}/`, 'cyan');
+
+      for (const subDir of config.dirs) {
+        const sourcePath = path.join(sharedDir, subDir);
+        const targetPath = path.join(targetDir, `.${stack}`, subDir);
+
+        if (fs.existsSync(sourcePath)) {
+          const files = processDirectory(sourcePath, targetPath, replacements, []);
+          for (const f of files) {
+            allFilesCreated.push(`.${stack}/${f}`);
+          }
+          log(`  ✓ ${subDir}/ (${files.length} files)`, 'green');
+        }
+      }
+
+      const orchSource = path.join(templatesDir, `.${stack}`, 'ORCHESTRATION.md');
+      const orchTarget = path.join(targetDir, `.${stack}`, 'ORCHESTRATION.md');
+      if (fs.existsSync(orchSource)) {
+        const content = fs.readFileSync(orchSource, 'utf8');
+        const processed = replaceTokens(content, replacements);
+        fs.writeFileSync(orchTarget, processed, 'utf8');
+        allFilesCreated.push(`.${stack}/ORCHESTRATION.md`);
+        log(`  ✓ ORCHESTRATION.md`, 'green');
+      }
+
+      const mainSource = path.join(templatesDir, `.${stack}`, config.mainFile);
+      const mainTarget = path.join(targetDir, `.${stack}`, config.mainFile);
+      if (fs.existsSync(mainSource)) {
+        const content = fs.readFileSync(mainSource, 'utf8');
+        const processed = replaceTokens(content, replacements);
+        fs.writeFileSync(mainTarget, processed, 'utf8');
+        allFilesCreated.push(`.${stack}/${config.mainFile}`);
+        log(`  ✓ ${config.mainFile}`, 'green');
+      }
+
+      const handoffDir = path.join(targetDir, config.handoffDir);
+      if (!fs.existsSync(handoffDir)) {
+        fs.mkdirSync(handoffDir, { recursive: true });
+        log(`  ✓ handoffs/`, 'green');
+      }
     }
 
-    log(`Source: ${templatesDir}`, 'cyan');
-    log(`Target: ${targetDir}\n`, 'cyan');
-
-    // Process all files
-    const filesCreated = [];
-    processDirectory(templatesDir, targetDir, replacements, filesCreated);
-
-    log(`\n✓ Created ${filesCreated.length} files`, 'green');
+    log(`\n✓ Created ${allFilesCreated.length} files total`, 'green');
 
     header('INSTALLING DEPENDENCIES');
 
@@ -182,8 +250,6 @@ async function main() {
       } catch (error) {
         log('⚠ npm install failed, but continuing. Run "npm install" manually in tasks/ directory.', 'yellow');
       }
-    } else {
-      log('⚠ tasks/ directory not found, skipping npm install', 'yellow');
     }
 
     header('INITIALIZING TASK DATABASE');
@@ -199,12 +265,10 @@ async function main() {
       }
     }
 
-    // Run v4 migration
-    header('RUNNING V4 MIGRATION');
     const migratePath = path.join(tasksDir, 'migrate-v4-artifacts.js');
     if (fs.existsSync(migratePath)) {
       try {
-        log('Adding artifact storage and iteration tracking...', 'cyan');
+        log('Running v4 migration...', 'cyan');
         execSync('node tasks/migrate-v4-artifacts.js', { cwd: targetDir, stdio: 'pipe' });
         log('✓ V4 migration complete', 'green');
       } catch (error) {
@@ -212,7 +276,6 @@ async function main() {
       }
     }
 
-    // Generate initial context digest
     try {
       log('Generating context digest...', 'cyan');
       execSync('node tasks/cli.js context-digest', { cwd: targetDir, stdio: 'pipe' });
@@ -221,28 +284,30 @@ async function main() {
       log('⚠ Digest generation skipped (fill in context files first)', 'yellow');
     }
 
-    // Create handoffs directory
-    const handoffsDir = path.join(targetDir, '.claude', 'handoffs');
-    if (!fs.existsSync(handoffsDir)) {
-      fs.mkdirSync(handoffsDir, { recursive: true });
-      log('✓ Created .claude/handoffs/ directory', 'green');
-    }
-
     header('SETUP COMPLETE!');
 
     log('\n📋 NEXT STEPS:\n', 'bright');
-    log('1. Fill in context files:', 'cyan');
-    log('   - .claude/context/project-overview.md');
-    log('   - .claude/context/design-system.md');
-    log('   - .claude/context/requirements-summary.md\n');
 
-    log('2. Create your first task:', 'cyan');
-    log('   node tasks/cli.js add --title "Your first task" --priority HIGH --description "..." --category Development\n');
+    const stackList = answers.stacks.map(s => `.${s}/`).join(', ');
+    log(`Installed stacks: ${stackList}`, 'cyan');
 
-    log('3. Start working:', 'cyan');
-    log('   Tell Claude: "work on task 1"\n');
+    for (const stack of answers.stacks) {
+      const config = STACK_CONFIG[stack];
+      log(`\n${colors.magenta}[${stack.toUpperCase()}]${colors.reset}`, 'bright');
+      log(`  1. Fill in context files:`);
+      log(`     - .${stack}/context/project-overview.md`);
+      log(`     - .${stack}/context/design-system.md`);
+      log(`     - .${stack}/context/requirements-summary.md`);
+      log(`  2. Start: cd your-project && ${stack === 'claude' ? 'claude' : stack === 'cursor' ? 'cursor agent' : 'gemini'}`);
+    }
 
-    log('📚 Read .claude/ORCHESTRATION.md for full workflow details', 'blue');
+    log('\n  3. Create your first task:', 'cyan');
+    log('     node tasks/cli.js add --title "Your first task" --priority HIGH --description "..." --category Development\n');
+
+    log('  4. Start working:', 'cyan');
+    log('     Tell your agent: "work on task 1"\n');
+
+    log('📚 Read .claude/ORCHESTRATION.md (or .agent/, .gemini/) for full workflow details', 'blue');
     log('🤖 Your orchestrator + subagent workflow is ready!\n', 'green');
 
   } catch (error) {

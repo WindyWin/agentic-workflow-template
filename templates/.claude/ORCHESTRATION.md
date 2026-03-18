@@ -1,7 +1,8 @@
-# Orchestration Guide
+# Orchestration Guide - Cursor Agent CLI
 
 **Project:** {{PROJECT_NAME}}
 **Task CLI:** `node tasks/cli.js`
+**Shared Data:** `.agent/agents/` → `.shared/agents/` | `.agent/context/` → `.shared/context/`
 
 ---
 
@@ -17,48 +18,20 @@ node tasks/cli.js get <id>
 node tasks/cli.js claim <id> --agent developer
 ```
 
-The CLI auto-infers and outputs model, reviews, and context files. Read the output:
-```
-✅ Task #5 claimed by developer
-   Model: sonnet
-   Reviews: qa,security
-   Context: requirements-summary.md, design-system.md
-```
-
-Use these values for all subagent spawning in subsequent steps. If the task already has explicit model/reviews in the DB, those override inference.
-
-### Step 2.5 — Pre-flight check
-
-Before spawning a developer, verify basics:
-```bash
-# Check listed files exist (if files_affected populated)
-for file in [files_affected split by comma]; do
-  [ -f "$file" ] || echo "⚠️ Missing: $file"
-done
-
-# Check test runner
-npx {{TESTING}} --version 2>/dev/null || echo "⚠️ Test runner not available"
-```
-
-If critical files are missing, notify the user before spawning. The orchestrator may resolve path issues (it can run bash) or ask the user.
+The CLI auto-infers and outputs model, reviews, and context files. Use these values for spawning subagents.
 
 ### Step 3 — Spawn developer subagent
 
+Use Cursor Agent's `/agent` or subagent spawning:
 ```
-Task(
-  description: "Developer - Task [id]: [title]",
-  subagent_type: "general-purpose",
-  model: [model from claim output],
-  prompt: "Read .claude/agents/developer.md and follow its instructions exactly.
-           Task ID: [id] | Title: [title]
-           Description: [full description]
-           Files Affected: [files_affected]
-           Context files to load: [from claim output]
-           Implement and return your structured report."
-)
+Read .agent/agents/developer.md and follow its instructions exactly.
+Task ID: [id] | Title: [title]
+Description: [full description]
+Files Affected: [files_affected]
+Context files to load: [from claim output]
 ```
 
-**After developer returns**, save the report as an artifact:
+After developer returns, save the report:
 ```bash
 node tasks/cli.js artifact save [id] --type dev_report --content "[developer's full structured response]" --agent developer
 ```
@@ -67,84 +40,41 @@ node tasks/cli.js artifact save [id] --type dev_report --content "[developer's f
 
 Check `reviews` value from the claim output.
 
-**If reviews = `none`:** Skip to Step 5.
-
-**Scoped fix review** (fix tasks from Step 6 loop):
-```
-Task(
-  description: "Reviewer - Task [id]: Verify fix",
-  subagent_type: "general-purpose",
-  model: [model from claim output],
-  prompt: "Read .claude/agents/reviewer.md.
-           REVIEW MODE: SCOPED FIX VERIFICATION
-           Task ID: [id]
-           ORIGINAL ISSUE: [the specific issue from failed review]
-           Retrieve dev report: node tasks/cli.js artifact get [id] --type dev_report
-           ONLY verify the specific issue was fixed. Return PASS or FAIL."
-)
-```
-
 **Standard review:**
 ```
-Task(
-  description: "Reviewer - Task [id]: [title]",
-  subagent_type: "general-purpose",
-  model: [model from claim output],
-  prompt: "Read .claude/agents/reviewer.md.
-           Task ID: [id]
-           REVIEW DIMENSIONS: [reviews from claim output]
-           Retrieve dev report: node tasks/cli.js artifact get [id] --type dev_report
-           Return your Consolidated Review Report."
-)
+Read .agent/agents/reviewer.md.
+Task ID: [id]
+REVIEW DIMENSIONS: [reviews from claim output]
+Retrieve dev report: node tasks/cli.js artifact get [id] --type dev_report
 ```
 
-**For CRITICAL priority tasks**, you MAY spawn 3 separate reviewers in parallel (qa-reviewer.md, security-ops.md, project-manager.md).
-
-**After reviewer returns**, save the report:
+After reviewer returns, save the report:
 ```bash
 node tasks/cli.js artifact save [id] --type review_report --content "[reviewer's report]" --agent reviewer
 ```
 
 ### Step 5 — Evaluate and complete
 
-**If reviews was `none`:**
-```bash
-node tasks/cli.js complete <id> --summary "[brief summary from developer report]"
-```
-
-**If reviews were run**, apply the decision matrix:
-
-| Signal in Report | Classification |
-|-----------------|----------------|
-| "CRITICAL", "FAIL", "Must Fix" | **FAIL** |
-| "PASS WITH WARNINGS", "Should Fix" | **WARNINGS** |
-| "PASS", "SECURE", "MEETS REQUIREMENTS" | **PASS** |
+<!-- Include: .shared/prompts/decision-matrix.md -->
 
 | Outcome | Action |
 |---------|--------|
-| Any FAIL | Create fix tasks: `node tasks/cli.js add --title "Fix: [issue]" --priority HIGH --description "[details]" --category Development --parent-task [id] --iteration [N]` |
-| All PASS | Complete: `node tasks/cli.js complete <id> --summary "[summary]"` |
-| PASS + WARNINGS | Complete + create follow-ups: `node tasks/cli.js add --title "Follow-up: [warning]" --priority LOW ...` |
+| Any FAIL | Create fix tasks |
+| All PASS | Complete |
+| PASS + WARNINGS | Complete + create follow-ups |
 
 ### Step 6 — Loop if needed
 
-| Outcome | Action |
-|---------|--------|
-| **FAIL** | Fix tasks created in Step 5. For EACH: claim → developer → scoped review → evaluate. |
-| **PASS** | Report completion. Run `node tasks/cli.js next` to suggest next task. |
-| **PASS_WITH_WARNINGS** | Report completion. Mention follow-ups. Suggest next task. |
+- **FAIL** → fix tasks created → claim → developer → scoped review → evaluate
+- **PASS** → report completion → suggest next task
+- **PASS_WITH_WARNINGS** → report completion + mention follow-ups
 
-### Fix Loop Circuit Breaker (max 3 iterations)
+### Circuit Breaker (max 3 iterations)
 
 | Iteration | Action |
 |-----------|--------|
-| 1-2 | Normal: fix developer → scoped review → evaluate |
-| 3 | Final attempt. If review still FAILs: |
-| | → `node tasks/cli.js block [id] --reason "Failed review 3x: [summary]"` |
-| | → Report to user: "Task blocked after 3 fix attempts. Consider splitting or redefining." |
-| | → Do NOT create another fix task. |
-
-Before spawning a fix developer, check the task's iteration value. If iteration >= 3 AND review FAIL → block.
+| 1-2 | Normal fix loop |
+| 3 | Final attempt. If still FAIL: block task |
 
 ---
 
@@ -153,76 +83,40 @@ Before spawning a fix developer, check the task's iteration value. If iteration 
 When user requests multiple tasks (e.g., "work on task 7 and 8"):
 
 ```
-Step 1-2:  Get + Claim task 7  |  Get + Claim task 8        (parallel Bash calls)
-Step 3:    Developer - Task 7  |  Developer - Task 8        (parallel Task calls, ONE message)
-Step 4:    Reviewer - Task 7   |  Reviewer - Task 8         (parallel Task calls, ONE message)
-Step 5:    Evaluate both (orchestrator, no subagent needed)
-Step 6:    Handle independently: PASS tasks done, FAIL tasks loop
+Step 1-2:  Get + Claim task 7  |  Get + Claim task 8        (parallel)
+Step 3:    Developer - Task 7  |  Developer - Task 8        (parallel)
+Step 4:    Reviewer - Task 7   |  Reviewer - Task 8         (parallel)
+Step 5:    Evaluate both
+Step 6:    Handle independently
 ```
 
-**Rules:**
-1. Same step across all tasks → single message with parallel tool calls
-2. Wait for ALL tasks to complete a step before advancing any
+Rules:
+1. Same step across all tasks → parallel tool calls
+2. Wait for ALL tasks to complete a step before advancing
 3. Loop independently on failures
-4. Label with task ID: `"Developer - Task 7: Build hero section"`
-
----
-
-## Error Recovery
-
-| Failure | Recovery |
-|---------|----------|
-| Subagent returns empty/garbage | Re-spawn once with same parameters. If second attempt fails, block task. |
-| Subagent timeout | Block task: "Subagent timeout — consider splitting task." |
-| Developer reports ISSUES ≠ "none" | Evaluate severity. Blocking → treat as FAIL. Informational → proceed to review. |
-| Reviewer report unparseable | Re-spawn once. If still unparseable → PASS_WITH_WARNINGS + follow-up: "Manual review needed." |
-| CLI command fails | Report error to user. Do not proceed to next step. |
 
 ---
 
 ## Subagent Roster
 
-All use `subagent_type: "general-purpose"` and read their `.md` file.
+All subagents read their role file from `.agent/agents/`.
 
 | Agent | File | When |
 |-------|------|------|
-| developer | `developer.md` | Step 3 |
-| reviewer | `reviewer.md` | Step 4 (default, consolidated) |
-| qa-reviewer | `qa-reviewer.md` | Step 4 (CRITICAL, 3-agent mode) |
-| security-ops | `security-ops.md` | Step 4 (CRITICAL, 3-agent mode) |
-| project-manager | `project-manager.md` | Step 4 (CRITICAL, 3-agent mode) |
-| task-manager | `task-manager.md` | On demand |
-| researcher | `researcher.md` | On demand |
-| decomposer | `decomposer.md` | On "decompose [goal]" |
-
----
-
-## Dry Run Mode
-
-When user says **"dry run task X"**:
-
-1. Run Steps 1-2 (get, claim — reads inference output)
-2. Run pre-flight checks (Step 2.5)
-3. **STOP. Do not spawn subagents.**
-
-Report:
-```
-Dry Run — Task #[id]: [title]
-  Model: [from claim]
-  Reviews: [from claim]
-  Context: [from claim]
-  Files: [from task]
-  Pre-flight: [✅ or ⚠️]
-  Subagent calls: [N developer + N reviewer]
-```
-
-Release claimed tasks after: `node tasks/cli.js release [id]`
+| developer | `.agent/agents/developer.md` | Step 3 |
+| reviewer | `.agent/agents/reviewer.md` | Step 4 |
+| qa-reviewer | `.agent/agents/qa-reviewer.md` | Step 4 (3-agent mode) |
+| security-ops | `.agent/agents/security-ops.md` | Step 4 (3-agent mode) |
+| project-manager | `.agent/agents/project-manager.md` | Step 4 (3-agent mode) |
+| task-manager | `.agent/agents/task-manager.md` | On demand |
+| researcher | `.agent/agents/researcher.md` | On demand |
+| decomposer | `.agent/agents/decomposer.md` | On "decompose" |
 
 ---
 
 ## Session Summary
 
-When user says **"done"**, **"wrap up"**, or all queued tasks complete:
+When user says **"done"** or **"wrap up"**:
 
 ```markdown
 # Session Summary — [date]
@@ -233,14 +127,8 @@ When user says **"done"**, **"wrap up"**, or all queued tasks complete:
 ## Blocked
 - Task #[id]: [title] (reason)
 
-## Still In Progress
-- Task #[id]: [title] (status)
-
-## Auto-Unblocked This Session
-- Task #[id] (was blocked by #[id])
-
 ## Next Session Suggestion
 - Task #[id] ([priority]) — [why this is next]
 ```
 
-Save to: `.claude/handoffs/session-[YYYY-MM-DD].md`
+Save to: `.agent/handoffs/session-[YYYY-MM-DD].md`
